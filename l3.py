@@ -21,15 +21,19 @@ ANOM_RATE = 0.07
 ANOM_MULT = (4.0, 8.0)
 HAMPEL_WINDOW = 15
 HAMPEL_K = 3.5
+FAMILY_ALPHA = 0.05
 Q_LOG10_RANGE = (-10.0, 2.0)
 MC_RUNS = 40
+KINDS = ["linear", "quad", "cubic", "turn", "harmonic"]
+KIND_TITLES = dict(linear="linear", quad="quadratic", cubic="cubic", turn="sharp turn", harmonic="harmonic")
 
 C = dict(
     raw="#78909C", anomaly="#EF5350", clean="#42A5F5", ab="#FFCA28",
-    lsm_d="#EF5350", abg="#66BB6A", lsm_n="#AB47BC", extrap="#FF7043",
-    true="#26C6DA", bg="#1A1D27", panel="#161B22", grid="#30363D",
-    text="#E6EDF3", subtext="#8B949E",
+    abg="#66BB6A", abg_ad="#AB47BC", ab_ad="#FF7043", true="#26C6DA", 
+    bg="#1A1D27", panel="#161B22", grid="#30363D", text="#E6EDF3",
 )
+FILTER_COLORS = {"a-b fixed": C["ab"], "a-b-g fixed": C["abg"],
+                 "a-b adaptive": C["ab_ad"], "a-b-g adaptive": C["abg_ad"]}
 
 
 def main():
@@ -81,12 +85,80 @@ def main():
         print(f"       relative to truth: mean={err.mean():+.4f}, RMSE={rmse(X[N0_INIT:, 0], truth[N0_INIT:]):.4f} "
             f"(measurement RMSE {rmse(z[N0_INIT:], truth[N0_INIT:]):.4f})")
 
+    print("Unbiasedness (Monte Carlo, batch mode, Lr_1 trend + white noise, "
+        f"{MC_RUNS * 2} realizations):")
+    bias_full = mc_bias_full_design(props)
+    mc_p = {}
+    for nm, v in bias_full.items():
+        mc_p[nm] = float(stats.ttest_1samp(v, 0).pvalue)
+        print(f"    {nm:<6} mean bias={v.mean():+.4f} +- {1.96 * v.std(ddof=1) / math.sqrt(len(v)):.4f} "
+            f"(95% CI), p(t-test)={mc_p[nm]:.3f} -> {'unbiased' if mc_p[nm] > 0.05 else 'BIASED'}")
+    eligible = [nm for nm in fits if mc_p[nm] > 0.05]
+    pool = eligible or list(fits)
+    chosen = min(pool, key=lambda nm: fits[nm]["aic"])
+    print("Rationale for filter selection:")
+    print(f"  1) unbiasedness requirement: passed {eligible if eligible else 'none (using AIC instead)'};")
+    print(f"  2) among them, minimum AIC: {chosen} (AIC: "
+        + ", ".join(f"{nm}={fits[nm]['aic']:.1f}" for nm in fits) + ");")
+    print(f"  SELECTED: {chosen}")
 
 
-    
+    print("\n============= 2: Divergence and Adaptive Filter =============")
+    mc = mc_suite(props)
+    summ = mc_summary(mc)
+    for kind in KINDS:
+        d = summ[summ.kind == kind]
+        print(f"\n  Signal: {KIND_TITLES[kind]}")
+        print(f"  {'Filter':<16}{'RMSE':>9}{'median':>9}{'bias':>10}{'p(bias)':>10}{'divergence,%':>15}")
+        for _, r in d.iterrows():
+            print(f"  {r['filter']:<16}{r.rmse:>9.3f}{r.rmse_med:>9.3f}{r.bias:>+10.3f}"
+                f"{r.p_bias:>10.3f}{r.diverged_pct:>15.0f}")
+    mc.to_csv(f"{OUT_DIR}/l3_monte_carlo.csv", index=False)
+
+
+    demo = {}
+    for kind in ("turn", "harmonic", "quad"):
+        rd = np.random.default_rng(777)
+        tr_k, z_k = make_signal(kind, n, props, rd)
+        sr_k = estimate_sigma_r(z_k[:ntr])
+        q2, _ = tune_q(z_k[:ntr], 2, sr_k)
+        Xf = kalman_run(z_k, 2, sr_k, q2)[0]
+        Xa, _, _, lam_k, _ = kalman_run(z_k, 2, sr_k, q2, adaptive=True)
+        demo[kind] = dict(truth=tr_k, z=z_k, Xf=Xf[:, 0], Xa=Xa[:, 0], lam=lam_k)
+
+
+    q2 = fits["a-b-g"]["q"]
+    Xa, nua, Sa, lam, _ = kalman_run(z, 2, sr, q2, adaptive=True)
+    print("\n  Adaptive a-b-g on the data (batch identification):")
+    print_report("a-b-g adaptive", innovation_report(nua, Sa))
+    print(f"    lambda>1 at {np.mean(lam[N0_INIT:] > 1) * 100:.1f}% of points; "
+        f"RMSE={rmse(Xa[N0_INIT:, 0], truth[N0_INIT:]):.4f}")
+
+    print("\n============= Results analysis =============")
+    for kind in KINDS:
+        d = summ[summ.kind == kind].set_index("filter")
+        bf = d.loc[["a-b fixed", "a-b-g fixed"], "rmse"].min()
+        ba = d.loc[["a-b adaptive", "a-b-g adaptive"], "rmse"].min()
+        print(f"  {KIND_TITLES[kind]:<20} best fixed RMSE={bf:.3f}, "
+            f"best adaptive RMSE={ba:.3f} ({bf / ba:.1f}x)")
+    print(f"  Divergence share: fixed {summ[summ['filter'].str.contains('fixed')].diverged_pct.mean():.0f}% -> "
+        f"adaptive {summ[summ['filter'].str.contains('adaptive')].diverged_pct.mean():.0f}%")
+
+    pd.DataFrame({"t": t, "truth": truth, "z_raw": z_raw, "z_clean": z,
+                "anomaly_true": anom_mask, "anomaly_detected": det,
+                "ab": fits["a-b"]["X"][:, 0], "abg": fits["a-b-g"]["X"][:, 0],
+                "abg_adaptive": Xa[:, 0], "lambda": lam}).to_csv(f"{OUT_DIR}/l3_results.csv", index=False)
+    summ.to_csv(f"{OUT_DIR}/l3_mc_summary.csv", index=False)
+
     plot_input(t, truth, z_raw, z, det, anom_mask, f"{OUT_DIR}/l3_input_and_cleaning.png")
     plot_filters(t, truth, z, fits, f"{OUT_DIR}/l3_filters.png")
     plot_innovations(fits, f"{OUT_DIR}/l3_innovation_diagnostics.png")
+    plot_divergence(t, demo, ntr, f"{OUT_DIR}/l3_divergence_adaptive.png")
+    plot_mc(summ, f"{OUT_DIR}/l3_monte_carlo.png")
+
+    if props["real"] is not None:
+        run_real(props["real"], f"{OUT_DIR}/l3_real_data.png")
+
 
 # input data
 
@@ -130,7 +202,7 @@ def make_signal(kind, n, props, rng, swing=SWING):
     return truth, truth + rng.normal(0, sigma, n)
 
 
-# ===
+# data exploration and anomalies
 
 def inject_anomalies(y, sigma, rng, rate=ANOM_RATE, mult=ANOM_MULT):
     n = len(y)
@@ -190,7 +262,6 @@ def study_data(z, t, label):
         rss_prev = rss
     print("    Sequential F-test for significance of trend degrees: " + "; ".join(line))
     return sr
-
 
 
 # state model and filters
@@ -331,7 +402,80 @@ def print_report(name, rep):
           f"({'inconsistent' if rep['inconsistent'] else 'consistent'})")
 
 
+#  monte carlo
 
+def mc_bias_full_design(props, n_runs=MC_RUNS * 2):
+    n = props["n"]
+    rows = {"a-b": [], "a-b-g": []}
+    for r in range(n_runs):
+        rng = np.random.default_rng(50000 + r)
+        truth, z = make_signal("quad", n, props, rng)
+        sr = estimate_sigma_r(z)
+        for order, nm in ((1, "a-b"), (2, "a-b-g")):
+            q, _ = tune_q(z, order, sr)
+            X = kalman_run(z, order, sr, q)[0]
+            rows[nm].append(np.mean(X[N0_INIT:, 0] - truth[N0_INIT:]))
+    return {k: np.array(v) for k, v in rows.items()}
+
+
+def mc_suite(props, n_runs=MC_RUNS):
+    n = props["n"]
+    ntr = int(n * IDENT_FRAC)
+    rows = []
+    for kind in KINDS:
+        for r in range(n_runs):
+            rng = np.random.default_rng(20000 + r)
+            truth, z = make_signal(kind, n, props, rng)
+            sr = estimate_sigma_r(z[:ntr])
+            rm_meas = rmse(z[ntr:], truth[ntr:])
+            for order, nm in ((1, "a-b"), (2, "a-b-g")):
+                q, _ = tune_q(z[:ntr], order, sr)
+                Xf = kalman_run(z, order, sr, q)[0]
+                Xa = kalman_run(z, order, sr, q, adaptive=True)[0]
+                for tag, X in (("fixed", Xf), ("adaptive", Xa)):
+                    err = X[ntr:, 0] - truth[ntr:]
+                    rm = float(np.sqrt(np.mean(err ** 2)))
+                    rows.append(dict(kind=kind, run=r, filter=f"{nm} {tag}", rmse=rm,
+                                     bias=float(err.mean()), diverged=rm > rm_meas))
+    return pd.DataFrame(rows)
+
+
+def mc_summary(mc):
+    out = []
+    for (kind, flt), d in mc.groupby(["kind", "filter"], sort=False):
+        out.append(dict(kind=kind, filter=flt, rmse=d.rmse.mean(), rmse_med=d.rmse.median(),
+                        bias=d.bias.mean(), p_bias=stats.ttest_1samp(d.bias, 0).pvalue,
+                        diverged_pct=d.diverged.mean() * 100))
+    return pd.DataFrame(out)
+
+
+def run_real(y, path):
+    n = len(y)
+    t = np.arange(n, dtype=float)
+    print("\n============= Real data (USD, NBU) =============")
+    sr = study_data(y, t, "USD")
+    z, _ = clean_data(y, t)
+    out = {}
+    for order, nm in ((1, "a-b"), (2, "a-b-g")):
+        q, nll = tune_q(z, order, sr)
+        X, nu, S, _, Ks = kalman_run(z, order, sr, q)
+        print(f"{nm:<6} q/R={q:.3e}, alpha={Ks[-1, 0]:.4f}, beta={Ks[-1, 1]:.5f}, AIC={2 * nll + 2:.2f}")
+        print_report(nm, innovation_report(nu, S))
+        out[nm] = X[:, 0]
+        if order == 2:
+            Xa, nua, Sa, lam, _ = kalman_run(z, 2, sr, q, adaptive=True)
+            print_report("a-b-g adaptive", innovation_report(nua, Sa))
+            print(f"    lambda>1 at {np.mean(lam[N0_INIT:] > 1) * 100:.1f}% of points")
+            out["a-b-g adaptive"] = Xa[:, 0]
+    fig, ax = plt.subplots(figsize=(12, 6), facecolor=C["bg"])
+    ax.plot(t, y, color=C["raw"], lw=0.8, alpha=0.6, label="USD (NBU)")
+    ax.plot(t, out["a-b"], color=C["ab"], lw=1.4, label="a-b")
+    ax.plot(t, out["a-b-g"], color=C["abg"], lw=1.4, label="a-b-g")
+    ax.plot(t, out["a-b-g adaptive"], color=C["abg_ad"], lw=1.4, ls="--", label="a-b-g adaptive")
+    ax_style(ax, "Real data: filtering")
+    ax.set_xlabel("t")
+    ax.set_ylabel("UAH")
+    _save(fig, path)
 
 
 # plots
@@ -419,9 +563,42 @@ def plot_innovations(fits, path):
     _save(fig, path)
 
 
+def plot_divergence(t, demo, ntr, path):
+    kinds = list(demo)
+    fig, axes = plt.subplots(2, len(kinds), figsize=(6 * len(kinds), 8), facecolor=C["bg"],
+                             gridspec_kw=dict(height_ratios=[3, 1]), sharex=True)
+    for j, kind in enumerate(kinds):
+        d = demo[kind]
+        ax = axes[0, j]
+        ax.plot(t, d["z"], color=C["raw"], lw=0.7, alpha=0.45, label="measurements")
+        ax.plot(t, d["truth"], color=C["true"], lw=1.8, ls="--", label="true signal")
+        ax.plot(t, d["Xf"], color=C["abg"], lw=1.4, label="a-b-g fixed")
+        ax.plot(t, d["Xa"], color=C["abg_ad"], lw=1.4, label="a-b-g adaptive")
+        ax.axvline(ntr, color=C["text"], ls=":", alpha=0.5)
+        lo, hi = d["truth"].min(), d["truth"].max()
+        pad = 0.3 * (hi - lo)
+        ax.set_ylim(lo - pad, hi + pad)
+        ax_style(ax, KIND_TITLES[kind])
+        axes[1, j].plot(t, d["lam"], color=C["abg_ad"], lw=1.2)
+        axes[1, j].axvline(ntr, color=C["text"], ls=":", alpha=0.5)
+        ax_style(axes[1, j], "lambda_k (memory decay)")
+        axes[1, j].set_xlabel("t (dotted line - end of identification)")
+    _save(fig, path)
 
+
+def plot_mc(summ, path):
+    flts = list(FILTER_COLORS)
+    fig, ax = plt.subplots(figsize=(12, 6), facecolor=C["bg"])
+    w = 0.2
+    for i, f in enumerate(flts):
+        vals = [summ[(summ.kind == k) & (summ["filter"] == f)].rmse.iloc[0] for k in KINDS]
+        ax.bar(np.arange(len(KINDS)) + (i - 1.5) * w, vals, w, color=FILTER_COLORS[f], label=f)
+    ax.set_yscale("log")
+    ax.set_xticks(np.arange(len(KINDS)), [KIND_TITLES[k] for k in KINDS])
+    ax_style(ax, f"Monte Carlo ({MC_RUNS} realizations): estimation RMSE on the streaming part")
+    ax.set_ylabel("RMSE (log scale)")
+    _save(fig, path)
 
 
 if __name__ == "__main__":
     main()
-
