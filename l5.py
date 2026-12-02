@@ -1,13 +1,9 @@
 import math
 import os
-import sys
 import time
 import warnings
 from functools import partial
 
-import matplotlib
-
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -19,6 +15,7 @@ from statsmodels.stats.diagnostic import acorr_ljungbox
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 from statsmodels.tsa.stattools import acf, adfuller, kpss
+warnings.filterwarnings("ignore")
 
 SEED = 42
 PERIOD = 7
@@ -28,25 +25,19 @@ H_ROLL, ROLL_STEP = 28, 14
 WD = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 COL = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
 
-
-
 PATH = "Data_Set_7.xlsx"
 OUT_PATH = "outputs"
 
 
-
 def main():
     os.makedirs(OUT_PATH, exist_ok=True)
-    t_all = time.time()
-    df = load(PATH)
-    y = build_series(df)
+    long_df = load(PATH)
+    y = build_series(long_df)
     N = len(y)
     T0 = N // 3
     print(f"Series: {y.index[0].date()} .. {y.index[-1].date()}, {N} days; observation (training) interval = {T0} days "
           f"(up to {y.index[T0 - 1].date()}); test = {N - T0} days")
-    
-    
-
+        
     props = training_properties(y, T0)
     print("\n=== 1. Properties of the training sample ===")
     for k, v in props["info"].items():
@@ -54,9 +45,7 @@ def main():
     plot_properties(y, T0, props, OUT_PATH)
 
 
-
     train = y.iloc[:T0]
-
     print("\n=== 2. Parameter optimization (rolling-origin CV on the training part, h<=%d) ===" % H_CV)
     P, TAB, RES = {}, {}, {}
     grids = GRIDS
@@ -71,37 +60,133 @@ def main():
     TAB["SARIMA_AIC"] = aic_rows[0]
 
 
-    models = make_models(P)
+    models_all = make_models(P)
     plot_optimization(TAB, P, y, T0, OUT_PATH)
     for k, v in TAB.items():
-        v.to_csv(os.path.join(OUT_PATH, f"tuning_{k}.csv"), index=False)
-
-    # long_df, preds, pis, scale = run_long(models, RES, P, y, T0, OUT_PATH)
-    # plot_long(y, T0, preds, pis, OUT_PATH)
-    # plot_metrics(long_df, OUT_PATH)
-    # long_df.to_csv(os.path.join(OUT_PATH, "long_metrics.csv"), index=False)
-    # pd.DataFrame({"date": y.index[T0:], "факт": y.iloc[T0:].values, **{k: v for k, v in preds.items()}}).to_csv(
-    #     os.path.join(OUT_PATH, "long_forecasts.csv"), index=False)
-
-    # roll_df, PR, T, per_origin = run_rolling(models, y, T0, scale, train.mean())
-    # roll_df.to_csv(os.path.join(OUT_PATH, "rolling_metrics.csv"), index=False)
-    # ef, cm = run_efficacy(models, per_origin, long_df, OUT_PATH)
-    # ef.to_csv(os.path.join(OUT_PATH, "efficacy_opt_vs_default.csv"), index=False)
-    # cm.to_csv(os.path.join(OUT_PATH, "comparison_window_vs_learning.csv"), index=False)
-    # plot_rolling(roll_df, PR, T, ef, OUT_PATH)
-
-    # # діагностика залишків вибраної SARIMA
-    # _, _, _, r = sarima_fc(train, train.index[:1], *P["SARIMA"], pi=True)
-    # resid = np.asarray(r.resid)[train.notna().to_numpy()]
-    # k = sum(P["SARIMA"][0][::2]) + sum(P["SARIMA"][1][::2])
-    # lb = acorr_ljungbox(resid, lags=[14, 28], model_df=min(k, 12))
-    # print(f"\nДіагностика SARIMA{P['SARIMA'][0]}x{P['SARIMA'][1]}_7: Ljung-Box p(14)={lb.lb_pvalue.iloc[0]:.3f}, p(28)={lb.lb_pvalue.iloc[1]:.3f}")
-
-    # best, _ = run_final(models, y, long_df, OUT_PATH)
-    # recommendations(info, roll_df, long_df, ef, cm, best, OUT_PATH)
+        v.to_csv(os.path.join(OUT_PATH, f"l5_tuning_{k}.csv"), index=False)
 
 
+    print("\n=== 3. Extrapolation: training on %d days, forecast over %s of the interval (%s days) ===" %
+          (T0, "/".join(str(f) for f in FRACS), "/".join(str(int(round(f * T0))) for f in FRACS)))
+    train, fut = y.iloc[:T0], y.iloc[T0:]
+    scale, tmean = mase_scale(train), train.mean()
+    preds, pis = {}, {}
+    models = {k: v for k, v in models_all.items() if "(auto)" not in k or k == "SARIMA-auto"}
+    for name, fn in models.items():
+        preds[name] = fn(train, fut.index)
+        R, D = RES.get(name.split("(")[0], (None, None)) if "(opt)" in name else (None, None)
+        if R is None and name != "SARIMA-auto":
+            R, D = cv_resid(fn, train)
+        if name == "SARIMA-auto":
+            _, lo, hi, _ = sarima_fc(train, fut.index, *P["SARIMA"], pi=True)
+            pis[name] = (lo, hi)
+        else:
+            q = pi_quant(R, D)
+            pk = fut.index.dayofweek
+            pis[name] = (clip0(preds[name] + q[pk, 0]), preds[name] + q[pk, 1])
+    rows = []
+    for name in models:
+        for f in FRACS:
+            n = int(round(f * T0))
+            n = min(n, len(fut))
+            d = metrics(fut.to_numpy()[:n], preds[name][:n], scale, tmean, fut.index[:n], pis[name][0][:n], pis[name][1][:n])
+            rows.append({"model": name, "group": GROUP[name], "fraction": f, "days": n, **d})
+    long_df = pd.DataFrame(rows)
+    piv = long_df.pivot(index="model", columns="fraction", values="MASE").reindex(list(models))
+    print("MASE (<1 better than seasonal naive on training data) by horizon:")
+    print(piv.round(2).to_string())
+    print("\n80% interval coverage (nominal 0.80):")
+    print(long_df.pivot(index="model", columns="fraction", values="80% coverage").reindex(list(models)).round(2).to_string())
+    print("\nWAPE of weekly sums:")
+    print(long_df.pivot(index="model", columns="fraction", values="weekly WAPE").reindex(list(models)).round(2).to_string())
+  
+    plot_long(y, T0, preds, pis, OUT_PATH)
+    plot_metrics(long_df, OUT_PATH)
+    long_df.to_csv(os.path.join(OUT_PATH, "l5_long_metrics.csv"), index=False)
+    pd.DataFrame({"date": y.index[T0:], "факт": y.iloc[T0:].values, **{k: v for k, v in preds.items()}}).to_csv(
+        os.path.join(OUT_PATH, "l5_long_forecasts.csv"), index=False)
 
+
+    print("\n=== 4. Rolling-origin evaluation on the test part (h<=%d, step %d days) ===" % (H_ROLL, ROLL_STEP))
+    origins = list(range(T0, len(y) - H_ROLL + 1, ROLL_STEP))
+    print(f"  origins: {len(origins)}")
+    models = models_all
+    PR, T, tm = {}, np.array([y.iloc[o:o + H_ROLL].to_numpy() for o in origins]), {}
+    for name, fn in models.items():
+        t = time.time()
+        PR[name] = np.array([fn(y.iloc[:o], y.index[o:o + H_ROLL]) for o in origins])
+        tm[name] = (time.time() - t) / len(origins)
+    rows, per_origin = [], {}
+    for name in models:
+        E = PR[name] - T
+        per_origin[name] = np.nanmean(np.abs(E), 1)
+        m = ~np.isnan(T)
+        agg = np.nansum(np.where(m, E, 0), 1)
+        rows.append({"model": name, "group": GROUP[name], "MAE": np.nanmean(np.abs(E)),
+                     "RMSE": math.sqrt(np.nanmean(E ** 2)), "WAPE": np.nansum(np.abs(E)) / np.nansum(T),
+                     "MASE": np.nanmean(np.abs(E)) / scale, "bias %": 100 * np.nansum(E) / np.nansum(T),
+                     "WAPE 28d-sum": np.abs(agg).sum() / np.nansum(T),
+                     "R2 vs mean": 1 - np.nansum(E ** 2) / np.nansum((T - tmean) ** 2),
+                     "MAE h1-7": np.nanmean(np.abs(E[:, :7])), "MAE h15-28": np.nanmean(np.abs(E[:, 14:])),
+                     "time per 1 forecast, s": tm[name]})
+    roll_df = pd.DataFrame(rows).sort_values("MASE")
+    print(roll_df.round(3).to_string(index=False))
+
+    roll_df.to_csv(os.path.join(OUT_PATH, "l5_rolling_metrics.csv"), index=False)
+
+
+    rng = np.random.default_rng(SEED)
+    print("\n=== 5. Effectiveness of optimization: optimized vs default parameters (rolling-origin, paired test) ===")
+    rows = []
+    for fam in ("MA", "SMA", "SES", "HW", "GBR", "RF"):
+        a, b = f"{fam}(opt)", f"{fam}(def)"
+        r = paired(per_origin[a], per_origin[b], rng)
+        m2 = long_df[long_df.fraction == 2.0].set_index("model").MASE
+        rows.append({"algorithm": fam, **r, "MASE long x2: def": m2[b], "MASE long x2: opt": m2[a]})
+    for fam in ("MA", "SMA", "SES"):
+        a, b = f"{fam}(auto)", f"{fam}(def)"
+        rows.append({"algorithm": f"{fam} (refit at each origin)", **paired(per_origin[a], per_origin[b], rng),
+                     "MASE long x2: def": np.nan, "MASE long x2: opt": np.nan})
+    ef = pd.DataFrame(rows)
+    print(ef.round(3).to_string(index=False))
+    print("\n=== 6. Rolling-window methods vs statistical learning (paired test; + = first is better) ===")
+    cmp = []
+    pairs = [("SMA(auto)", "GBR(opt)"), ("SMA(opt)", "GBR(opt)"), ("SMA(opt)", "RF(opt)"), ("HW(opt)", "GBR(opt)"), ("HW(opt)", "RF(opt)"),
+             ("SARIMA-auto", "GBR(opt)"), ("SARIMA-auto", "SMA(opt)"), ("SMA(opt)", "WDmean"), ("HW(opt)", "SNaive"),
+             ("RF(opt)", "SNaive"), ("SMA(opt)", "Ridge(opt)")]
+    for a, b in pairs:
+        cmp.append({"A": a, "B": b, **paired(per_origin[a], per_origin[b], rng)})
+    cm = pd.DataFrame(cmp)
+    print(cm.round(3).to_string(index=False))
+    ef.to_csv(os.path.join(OUT_PATH, "l5_efficacy_opt_vs_default.csv"), index=False)
+    cm.to_csv(os.path.join(OUT_PATH, "l5_comparison_window_vs_learning.csv"), index=False)
+    plot_rolling(roll_df, PR, T, ef, OUT_PATH)
+
+
+    _, _, _, r = sarima_fc(train, train.index[:1], *P["SARIMA"], pi=True)
+    resid = np.asarray(r.resid)[train.notna().to_numpy()]
+    k = sum(P["SARIMA"][0][::2]) + sum(P["SARIMA"][1][::2])
+    lb = acorr_ljungbox(resid, lags=[14, 28], model_df=min(k, 12))
+    print(f"\nSARIMA diagnostics {P['SARIMA'][0]}x{P['SARIMA'][1]}_7: Ljung-Box p(14)={lb.lb_pvalue.iloc[0]:.3f}, p(28)={lb.lb_pvalue.iloc[1]:.3f}")
+
+    N = len(y)
+    mase = long_df.pivot(index="model", columns="fraction", values="MASE").mean(1)
+    mase = mase[[m for m in mase.index if m not in ("Mean", "SNaive", "WDmean") and "(def)" not in m]]
+    best = mase.idxmin()
+    print(f"\n=== 7. Extrapolation beyond the data (full sample {N} days) with model '{best}' (best mean MASE among optimized models) ===")
+    fut_idx = pd.date_range(y.index[-1] + pd.Timedelta(days=1), periods=int(round(2 * N)), freq="D")
+    res = {}
+    for nm in {best, "WDmean", "SMA(opt)"}:
+        res[nm] = models[nm](y, fut_idx)
+    rows = []
+    for f in FRACS:
+        n = int(round(f * N))
+        rows.append({"fraction": f, "days": n, "end": fut_idx[n - 1].date(), "avg. daily revenue": res[best][:n].mean(),
+                     "sum over period": res[best][:n].sum()})
+    tb = pd.DataFrame(rows)
+    print(tb.round({"avg. daily revenue": 0, "sum over period": 0}).to_string(index=False))
+    pd.DataFrame({"date": fut_idx, **res}).to_csv(os.path.join(OUT_PATH, "l5_final_extrapolation.csv"), index=False)
+    plot_final(y, fut_idx, res, OUT_PATH)
 
 
 # data
@@ -129,7 +214,6 @@ def build_series(df):
 
 def gapfill(y):
     return y.interpolate(method="time", limit_direction="both")
-
 
 
 # algorithms
@@ -196,10 +280,7 @@ def f_sarima(y, idx, order=(1, 0, 1), sorder=(1, 0, 0)):
     except Exception:
         return f_sma(y, idx, None)
 
-    
-
-
-
+# 
 
 def cal_X(idx, t0, dom=False):
     dow = idx.dayofweek.to_numpy()
@@ -246,7 +327,6 @@ def f_rf(y, idx, leaf=1, depth=None):
     return clip0(out)
 
 
-
 GRIDS = {
     "MA": (f_ma, [{"w": w} for w in (3, 5, 7, 10, 14, 21, 28, 42, 56, 84)]),
     "SMA": (f_sma, [{"K": k} for k in (1, 2, 3, 4, 6, 8, 12, 16)]),
@@ -264,7 +344,6 @@ def f_auto(y, idx, key):
         return fn(y, idx, **grid[0])
     p, _, _ = tune(fn, grid, y)
     return fn(y, idx, **p)
-
 
 
 # metrics and rolling-origin
@@ -333,10 +412,6 @@ def paired(a, b, rng):
             "CI95 low": np.quantile(bs, .025), "CI95 high": np.quantile(bs, .975), "Wilcoxon p": p, "origins": int(m.sum())}
 
 
-
-
-
-
 # properties
 
 def training_properties(y, T0):
@@ -355,10 +430,6 @@ def training_properties(y, T0):
             "ACF(1)": a[1], "ACF(7)": a[7],
             "dominant periods (days)": ", ".join(f"{t:.1f}" for t in top)}
     return dict(info=info, periodogram=(fr, pw), train=tr, yf=yf)
-
-
-
-
 
 
 # optimization
@@ -388,7 +459,6 @@ def sarima_search(train, out_rows):
     return best.order, best.sorder[::2], cand
 
 
-
 def make_models(P):
     so = P["SARIMA"]
     return {
@@ -413,11 +483,7 @@ GROUP = {"Mean": "baseline", "SNaive": "baseline", "WDmean": "baseline", "MA(def
          "RF(def)": "training", "RF(opt)": "training"}
 
 
-
-
-
 # plots
-
 
 def save(fig, out, name):
     fig.tight_layout()
@@ -475,7 +541,73 @@ def plot_optimization(TAB, P, y, T0, out):
     save(fig, out, "l5_2_optimization.png")
 
 
+def plot_long(y, T0, preds, pis, out):
+    fut = y.iloc[T0:]
+    show = ["WDmean", "SMA(opt)", "HW(opt)", "SARIMA-auto", "Ridge(opt)", "GBR(opt)", "RF(opt)"]
+    fig, ax = plt.subplots(2, 1, figsize=(14, 9))
+    ax[0].plot(y.index, y.rolling(28, min_periods=10, center=True).mean(), color="black", lw=2, label="actual (rolling 28 d)")
+    for i, n in enumerate(show):
+        ax[0].plot(fut.index, pd.Series(preds[n], index=fut.index).rolling(28, min_periods=1).mean(), color=COL[i % 8], lw=1.3, label=n)
+    ax[0].axvline(y.index[T0], color="grey", ls="--")
+    for f in FRACS:
+        ax[0].axvline(y.index[min(T0 + int(round(f * T0)), len(y) - 1)], color="grey", ls=":")
+    ax[0].set_title("Extrapolation: rolling 28 d of the forecast; dotted lines - 0.5 / 1 / 1.5 / 2 of the interval")
+    ax[0].legend(ncol=4)
+    n = 56
+    ax[1].plot(fut.index[:n], fut.iloc[:n], "o-", color="black", ms=3, lw=.8, label="actual")
+    for i, nm in enumerate(["SMA(opt)", "SARIMA-auto"]):
+        ax[1].plot(fut.index[:n], preds[nm][:n], color=COL[i], lw=1.5, label=nm)
+        ax[1].fill_between(fut.index[:n], pis[nm][0][:n], pis[nm][1][:n], color=COL[i], alpha=.12, label=f"80% interval {nm}")
+    ax[1].set_title("First 8 weeks of extrapolation: forecast and 80% intervals")
+    ax[1].legend(ncol=3)
+    save(fig, out, "l5_3_extrapolation.png")
 
+
+def plot_metrics(long_df, out):
+    show = ["WDmean", "MA(opt)", "SMA(opt)", "SES(opt)", "HW(opt)", "SARIMA-auto", "Ridge(opt)", "GBR(opt)", "RF(opt)"]
+    fig, ax = plt.subplots(1, 4, figsize=(17, 4.5))
+    for a, (c, t) in zip(ax, [("MASE", "MASE"), ("weekly WAPE", "WAPE of weekly sums"), ("bias %", "Bias, % of actual sum"),
+                              ("80% coverage", "80% interval coverage")]):
+        for i, n in enumerate(show):
+            s = long_df[long_df.model == n]
+            a.plot(s.fraction, s[c], "o-", color=COL[i % 8], label=n, ls="-" if i < 8 else "--")
+        a.set_title(t)
+        a.set_xlabel("fraction of observation interval")
+    ax[3].axhline(.8, color="grey", ls=":")
+    ax[0].axhline(1, color="grey", ls=":")
+    ax[0].legend(fontsize=7)
+    save(fig, out, "l5_4_metrics_by_horizon.png")
+
+
+def plot_rolling(roll_df, P, T, ef, out):
+    fig, ax = plt.subplots(1, 3, figsize=(17, 5))
+    for i, n in enumerate(["SNaive", "WDmean", "MA(opt)", "SMA(opt)", "HW(opt)", "SARIMA-auto", "GBR(opt)", "RF(opt)"]):
+        ax[0].plot(range(1, H_ROLL + 1), np.nanmean(np.abs(P[n] - T), 0), color=COL[i % 8], label=n)
+    ax[0].set_title("MAE vs horizon h (rolling-origin)")
+    ax[0].set_xlabel("h, days")
+    ax[0].legend(fontsize=7)
+    r = roll_df.sort_values("MASE")
+    ax[1].barh(r.model[::-1], r.MASE[::-1], color=[COL[{"baseline": 4, "window": 0, "ARIMA": 2, "training": 1}[g]] for g in r.group[::-1]])
+    ax[1].axvline(1, color="grey", ls=":")
+    ax[1].set_title("MASE (color: baseline / window / ARIMA / training)")
+    ax[2].barh(ef.algorithm[::-1], ef["relative %"][::-1],
+               color=[COL[2] if p < .05 else COL[3] for p in ef["Wilcoxon p"][::-1]])
+    ax[2].axvline(0, color="grey")
+    ax[2].set_title("MAE improvement: optimum vs default, % (green: p<0.05)")
+    save(fig, out, "l5_5_rolling_efficacy.png")
+
+
+def plot_final(y, fut_idx, res, out):
+    fig, ax = plt.subplots(figsize=(14, 4.5))
+    ax.plot(y.index, y.rolling(28, min_periods=10, center=True).mean(), color="black", lw=2, label="actual (28-day MA)")
+    for i, (nm, v) in enumerate(res.items()):
+        ax.plot(fut_idx, pd.Series(v, index=fut_idx).rolling(28, min_periods=1).mean(), color=COL[i], label=nm)
+    for f in FRACS:
+        ax.axvline(fut_idx[int(round(f * len(y))) - 1], color="grey", ls=":")
+    ax.axvline(y.index[-1], color="grey", ls="--")
+    ax.set_title("Extrapolation beyond the data at 0.5 / 1 / 1.5 / 2 intervals (backtest only validates up to ~446 days)")
+    ax.legend()
+    save(fig, out, "l5_6_final_extrapolation.png")
 
 
 if __name__ == "__main__":
