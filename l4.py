@@ -12,19 +12,12 @@ from statsmodels.tsa.seasonal import STL
 from statsmodels.tsa.stattools import acf, adfuller, kpss
 
 
-
 SEED = 42
 PERIOD = 7
+N_SIM = 200
 PATH = "Data_Set_7.xlsx"
 OUT_DIR = "outputs"
 os.makedirs(OUT_DIR, exist_ok=True)
-L1_CSV = os.path.join(OUT_DIR, "l1_nbu_exchange_rates_1y.csv")
-L1_COLUMN = "USD"
-FALLBACK_PROPS = dict(n=366, coeffs=np.array([-0.00002201, 0.017799, 41.300157]), sigma=0.246, phi=0.946)
-
-
-
-N_SIM = 200
 WD = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 COL = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
 
